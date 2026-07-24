@@ -12,6 +12,7 @@ from pathlib import Path
 SKILL_NAME = "github-star-index-sync"
 REQUIRED_FILES = (
     "SKILL.md",
+    "assets/github-star-index.css",
     "scripts/build_index.py",
     "scripts/install.py",
 )
@@ -94,7 +95,12 @@ def make_relative_link(entry: Path, target: Path) -> None:
 def install(args: argparse.Namespace) -> int:
     source = Path(__file__).resolve().parents[1]
     home = Path(args.home).expanduser().resolve()
-    canonical = home / ".agents" / "skills" / SKILL_NAME
+    canonical_entry = home / ".agents" / "skills" / SKILL_NAME
+    canonical = (
+        canonical_entry.resolve()
+        if canonical_entry.is_symlink()
+        else canonical_entry
+    )
     entries = [
         home / ".codex" / "skills" / SKILL_NAME,
         home / ".claude" / "skills" / SKILL_NAME,
@@ -103,6 +109,8 @@ def install(args: argparse.Namespace) -> int:
 
     print(f"[PLAN] 来源: {source}")
     print(f"[PLAN] 共享目录: {canonical}")
+    if canonical_entry.is_symlink():
+        print(f"[PLAN] 保留共享入口: {canonical_entry} -> {canonical}")
     for entry in entries:
         print(f"[PLAN] 入口: {entry} -> {canonical}")
     if args.dry_run:

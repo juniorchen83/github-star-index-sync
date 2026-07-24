@@ -1,0 +1,63 @@
+/*
+ * GitHub Star Index
+ * Scoped to notes whose frontmatter includes: cssclasses: [github-star-index]
+ */
+
+.github-star-index {
+  --gsi-accent: var(--interactive-accent);
+  --gsi-border: var(--background-modifier-border);
+  --gsi-category-bg: var(--background-secondary);
+  --gsi-group-bg: var(--background-primary-alt);
+  --gsi-card-bg: var(--background-primary);
+}
+
+.markdown-preview-view.github-star-index h2,
+.markdown-source-view.mod-cm6.github-star-index .HyperMD-header-2 {
+  margin-block: 2.4rem 1.15rem;
+  padding: 0.7rem 0.9rem;
+  border-left: 0.38rem solid var(--gsi-accent);
+  border-radius: var(--radius-s);
+  background: var(--gsi-category-bg);
+  color: var(--text-normal);
+  letter-spacing: 0.01em;
+}
+
+.markdown-preview-view.github-star-index h3,
+.markdown-source-view.mod-cm6.github-star-index .HyperMD-header-3 {
+  margin-block: 1.55rem 0.85rem;
+  padding: 0.48rem 0.75rem;
+  border-bottom: 2px solid var(--gsi-accent);
+  border-radius: var(--radius-s) var(--radius-s) 0 0;
+  background: var(--gsi-group-bg);
+  color: var(--text-normal);
+}
+
+.markdown-preview-view.github-star-index h4,
+.markdown-source-view.mod-cm6.github-star-index .HyperMD-header-4 {
+  margin-block: 1rem 0;
+  padding: 0.62rem 0.8rem;
+  border: 1px solid var(--gsi-border);
+  border-left: 0.26rem solid var(--gsi-accent);
+  border-radius: var(--radius-s) var(--radius-s) 0 0;
+  background: var(--gsi-card-bg);
+  color: var(--text-normal);
+}
+
+.markdown-preview-view.github-star-index h4 + ul {
+  margin-block: 0 1rem;
+  padding: 0.65rem 1rem 0.75rem 2.2rem;
+  border: 1px solid var(--gsi-border);
+  border-top: 0;
+  border-radius: 0 0 var(--radius-s) var(--radius-s);
+  background: var(--gsi-card-bg);
+}
+
+.markdown-source-view.mod-cm6.github-star-index .HyperMD-list-line {
+  padding-inline: 1rem;
+  background: var(--gsi-card-bg);
+}
+
+.markdown-preview-view.github-star-index h2:first-of-type,
+.markdown-source-view.mod-cm6.github-star-index .HyperMD-header-2:first-of-type {
+  margin-top: 1.6rem;
+}

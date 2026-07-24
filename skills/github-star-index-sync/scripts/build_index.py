@@ -25,7 +25,8 @@ from typing import Any, Iterable
 
 KEYCHAIN_SERVICE = "github-star-index-token"
 GITHUB_API_BASE = "https://api.github.com"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+LEGACY_SCHEMA_VERSION = 2
 CONFIG_SCHEMA_VERSION = 1
 TIMEZONE = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
 CONFIG_ENV = "GITHUB_STAR_INDEX_CONFIG"
@@ -33,8 +34,17 @@ DEFAULT_STATE = ".github-star-index/state.json"
 DEFAULT_PENDING = ".github-star-index/pending.json"
 DEFAULT_SOURCE = "github-star"
 DEFAULT_OUTPUT = "GitHub Star 索引.md"
-PURPOSE_LIMIT = 50
-AUDIENCE_LIMIT = 20
+STYLE_NAME = "github-star-index"
+STYLE_FILENAME = f"{STYLE_NAME}.css"
+POSITIONING_LIMIT = 65
+HIGHLIGHT_LIMIT = 30
+SCENARIO_LIMIT = 25
+KEYWORD_LIMIT = 12
+KEYWORD_MIN = 3
+KEYWORD_MAX = 5
+POSITIONING_UNKNOWN = "项目定位无法确认"
+HIGHLIGHT_UNKNOWN = "核心特点无法确认"
+SCENARIO_UNKNOWN = "适用场景无法确认"
 MAX_WORKERS = 6
 REQUEST_RETRIES = 2
 
@@ -48,6 +58,12 @@ PRIORITY_HEADINGS = {
     "key features",
     "capabilities",
     "why",
+    "use cases",
+    "use case",
+    "benefits",
+    "outputs",
+    "output",
+    "examples",
 }
 STOP_HEADINGS = {
     "installation",
@@ -144,7 +160,7 @@ class GitHubClient:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     raw = list(sys.argv[1:] if argv is None else argv)
-    commands = {"configure", "doctor", "prepare", "finalize"}
+    commands = {"configure", "doctor", "install-style", "prepare", "finalize"}
     if not raw or raw[0] not in commands:
         raw.insert(0, "prepare")
 
@@ -172,6 +188,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     add_common(doctor_parser)
 
+    style_parser = subparsers.add_parser(
+        "install-style", help="Install and enable the scoped Obsidian CSS snippet"
+    )
+    add_common(style_parser)
+
     prepare_parser = subparsers.add_parser("prepare", help="Fetch sources and prepare changed items")
     add_common(prepare_parser)
     prepare_parser.add_argument(
@@ -190,6 +211,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     finalize_parser = subparsers.add_parser("finalize", help="Validate updates and render the index")
     add_common(finalize_parser)
     finalize_parser.add_argument("--updates", required=True, help="Codex-generated update JSON")
+    finalize_parser.add_argument(
+        "--approve-taxonomy",
+        action="store_true",
+        help="Apply user-confirmed category, group, or existing-project placement changes",
+    )
     return parser.parse_args(raw)
 
 
@@ -339,16 +365,84 @@ def doctor(args: argparse.Namespace) -> int:
         state = load_state(state_path)
         print(
             f"[OK] 状态文件: {state_path} "
-            f"({len(state['projects'])} 个项目, {len(state['categories'])} 个分类)"
+            f"(schema v{state['schema_version']}, {len(state['projects'])} 个项目, "
+            f"{len(state['categories'])} 个分类, {len(state['groups'])} 个用途组)"
         )
+        if state["schema_version"] == LEGACY_SCHEMA_VERSION:
+            print("[WARN] 状态文件将在下次 prepare/finalize 时迁移到 schema v3。")
     else:
         print(f"[WARN] 状态文件尚未生成: {state_path}")
+    style_path = vault / ".obsidian" / "snippets" / STYLE_FILENAME
+    appearance_path = vault / ".obsidian" / "appearance.json"
+    appearance_valid = True
+    try:
+        appearance = load_json(appearance_path) if appearance_path.is_file() else {}
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        appearance = {}
+        appearance_valid = False
+        print(f"[ERROR] Obsidian 外观配置无法读取: {appearance_path} ({exc})")
+    enabled_snippets = appearance.get("enabledCssSnippets", [])
+    style_enabled = isinstance(enabled_snippets, list) and STYLE_NAME in enabled_snippets
+    print(
+        f"[{'OK' if style_path.is_file() else 'WARN'}] 索引样式: "
+        f"{'已安装' if style_path.is_file() else '未安装'} ({style_path})"
+    )
+    print(
+        f"[{'OK' if style_enabled else 'WARN'}] 索引样式启用状态: "
+        f"{'已启用' if style_enabled else '未启用'}"
+    )
     token_source = get_token_source()
     level = "OK" if token_source != "未配置" else "ERROR"
     print(f"[{level}] GitHub Token: {token_source}")
     if platform.system() == "Darwin":
         print("[INFO] Claude Code 若无法访问 vault，请运行 `/add-dir <vault路径>`。")
-    return 0 if vault.is_dir() and source_path.is_dir() and token_source != "未配置" else 1
+    return (
+        0
+        if vault.is_dir()
+        and source_path.is_dir()
+        and token_source != "未配置"
+        and appearance_valid
+        else 1
+    )
+
+
+def install_style(args: argparse.Namespace) -> int:
+    vault = Path(args.vault).expanduser().resolve()
+    obsidian_path = vault / ".obsidian"
+    if not obsidian_path.is_dir():
+        raise FileNotFoundError(f"vault 中不存在 .obsidian 目录: {obsidian_path}")
+
+    source_path = Path(__file__).resolve().parents[1] / "assets" / STYLE_FILENAME
+    if not source_path.is_file():
+        raise FileNotFoundError(f"skill 缺少索引样式资源: {source_path}")
+
+    appearance_path = obsidian_path / "appearance.json"
+    appearance = load_json(appearance_path) if appearance_path.is_file() else {}
+    enabled = appearance.get("enabledCssSnippets", [])
+    if not isinstance(enabled, list) or any(not isinstance(item, str) for item in enabled):
+        raise ValueError(f"enabledCssSnippets 必须是字符串数组: {appearance_path}")
+
+    snippets_path = obsidian_path / "snippets"
+    destination = snippets_path / STYLE_FILENAME
+    css = source_path.read_text(encoding="utf-8")
+    style_changed = not destination.is_file() or destination.read_text(encoding="utf-8") != css
+    if style_changed:
+        atomic_write_text(destination, css)
+
+    config_changed = STYLE_NAME not in enabled
+    if config_changed:
+        appearance["enabledCssSnippets"] = [*enabled, STYLE_NAME]
+        atomic_write_json(appearance_path, appearance)
+
+    if style_changed:
+        print(f"[OK] 已安装索引样式: {destination}")
+    else:
+        print(f"[OK] 索引样式已是最新版本: {destination}")
+    if config_changed:
+        print(f"[OK] 已在 Obsidian 中启用样式: {STYLE_NAME}")
+    else:
+        print(f"[OK] Obsidian 样式已启用: {STYLE_NAME}")
+    return 0
 
 
 def parse_scalar(value: str) -> Any:
@@ -543,6 +637,25 @@ def source_fingerprint(source: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def normalize_owner(
+    value: Any,
+    fallback_login: str,
+) -> dict[str, str]:
+    raw = value if isinstance(value, dict) else {}
+    login = str(raw.get("login") or fallback_login).strip() or fallback_login
+    owner_type = str(raw.get("type") or "").strip()
+    if owner_type not in {"Organization", "User", "Bot"}:
+        owner_type = ""
+    url = str(raw.get("html_url") or raw.get("url") or "").strip()
+    if not re.match(r"^https?://", url):
+        url = f"https://github.com/{login}"
+    return {
+        "login": login,
+        "type": owner_type,
+        "url": url,
+    }
+
+
 def fetch_project(
     project: Project,
     previous: dict[str, Any],
@@ -557,15 +670,30 @@ def fetch_project(
     readme_etag = old_source.get("readme_etag", "")
     readme_evidence = old_source.get("readme_evidence", "")
     readme_digest = old_source.get("readme_digest", "")
+    stars = parse_int(previous.get("stars")) or project.stars
+    owner = normalize_owner(previous.get("owner"), project.owner)
+    owner_needs_refresh = not owner.get("type")
 
     try:
-        status, repo_data, repo_etag = client.get_repo(project.owner, project.repo, repo_etag)
+        status, repo_data, repo_etag = client.get_repo(
+            project.owner,
+            project.repo,
+            "" if owner_needs_refresh else repo_etag,
+        )
         if status != 304:
             repo_description = str(repo_data.get("description") or "").strip()
             topics = [str(topic).strip() for topic in repo_data.get("topics") or []]
             default_branch = str(repo_data.get("default_branch") or "").strip()
+            stars = parse_int(repo_data.get("stargazers_count")) or stars
+            owner = normalize_owner(repo_data.get("owner"), project.owner)
+            if not owner.get("type"):
+                warnings.append(f"{project.display_repo}: GitHub 未返回可识别的拥有者类型")
     except Exception as exc:  # noqa: BLE001
-        warnings.append(f"{project.display_repo}: 仓库元数据获取失败 ({exc})")
+        fallback_label = "旧状态" if parse_int(previous.get("stars")) else "本地笔记"
+        warnings.append(
+            f"{project.display_repo}: 仓库元数据获取失败，Star 数已使用{fallback_label}，"
+            f"拥有者已使用仓库地址 ({exc})"
+        )
 
     try:
         status, readme_text, readme_etag = client.get_readme(
@@ -602,6 +730,8 @@ def fetch_project(
         "readme_digest": readme_digest,
         "local_description": project.local_description,
         "source_basis": source_basis,
+        "stars": stars,
+        "owner": owner,
     }
     source["fingerprint"] = source_fingerprint(source)
     return project.key, source, warnings
@@ -616,7 +746,9 @@ def empty_state() -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "updated_at": "",
         "categories": [],
+        "groups": [],
         "projects": {},
+        "taxonomy_review_fingerprint": "",
     }
 
 
@@ -632,13 +764,16 @@ def load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
         return empty_state()
     state = load_json(path)
-    if state.get("schema_version") != SCHEMA_VERSION:
+    if state.get("schema_version") not in {LEGACY_SCHEMA_VERSION, SCHEMA_VERSION}:
         raise ValueError(
-            f"状态文件版本不兼容: {state.get('schema_version')}，需要 {SCHEMA_VERSION}"
+            f"状态文件版本不兼容: {state.get('schema_version')}，"
+            f"仅支持 {LEGACY_SCHEMA_VERSION} 或 {SCHEMA_VERSION}"
         )
     state.setdefault("categories", [])
+    state.setdefault("groups", [])
     state.setdefault("projects", {})
     state.setdefault("updated_at", "")
+    state.setdefault("taxonomy_review_fingerprint", "")
     return state
 
 
@@ -668,6 +803,10 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def project_record(project: Project, source: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
     record = dict(previous)
+    record.pop("purpose", None)
+    record.pop("audience", None)
+    stored_source = dict(source)
+    owner = normalize_owner(stored_source.pop("owner", previous.get("owner")), project.owner)
     record.update(
         {
             "key": project.key,
@@ -676,14 +815,19 @@ def project_record(project: Project, source: dict[str, Any], previous: dict[str,
             "url": project.url,
             "note_path": project.relative_note_path,
             "language": project.language,
-            "stars": project.stars,
-            "source": source,
+            "stars": parse_int(source.get("stars")) or project.stars,
+            "owner": owner,
+            "source": stored_source,
         }
     )
     return record
 
 
-def project_for_pending(record: dict[str, Any], locked_category: bool) -> dict[str, Any]:
+def project_for_pending(
+    record: dict[str, Any],
+    locked_category: bool,
+    locked_group: bool,
+) -> dict[str, Any]:
     source = record["source"]
     return {
         "key": record["key"],
@@ -696,51 +840,104 @@ def project_for_pending(record: dict[str, Any], locked_category: bool) -> dict[s
         "repo_description": source.get("repo_description", ""),
         "local_description": source.get("local_description", ""),
         "readme_evidence": source.get("readme_evidence", ""),
-        "source_basis": source.get("source_basis", "insufficient"),
+        "available_source_basis": source.get("source_basis", "insufficient"),
         "existing_category_id": record.get("category_id", ""),
         "category_locked": locked_category,
+        "existing_group_id": record.get("group_id", ""),
+        "group_locked": locked_group,
     }
+
+
+def format_stars(value: Any) -> str:
+    stars = max(parse_int(value), 0)
+    if stars < 1_000:
+        return str(stars)
+    if stars < 1_000_000:
+        rendered = f"{stars / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{rendered}k"
+    rendered = f"{stars / 1_000_000:.1f}".rstrip("0").rstrip(".")
+    return f"{rendered}m"
+
+
+def render_owner(record: dict[str, Any]) -> str:
+    fallback_login = str(record.get("repo", "")).split("/", 1)[0].strip()
+    owner = normalize_owner(record.get("owner"), fallback_login)
+    owner_types = {
+        "Organization": "组织",
+        "User": "个人",
+        "Bot": "机器人",
+    }
+    suffix = f"（{owner_types[owner['type']]}）" if owner["type"] in owner_types else ""
+    return f"[{owner['login']}]({owner['url']}){suffix}"
 
 
 def render_markdown(state: dict[str, Any]) -> str:
     projects = state.get("projects", {})
     categories = sorted(state.get("categories", []), key=lambda item: item["order"])
-    grouped: dict[str, list[dict[str, Any]]] = {item["id"]: [] for item in categories}
+    groups = sorted(state.get("groups", []), key=lambda item: item["order"])
+    grouped: dict[str, list[dict[str, Any]]] = {item["id"]: [] for item in groups}
     for record in projects.values():
-        grouped.setdefault(record["category_id"], []).append(record)
+        grouped.setdefault(record["group_id"], []).append(record)
 
     lines = [
+        "---",
+        "cssclasses:",
+        f"  - {STYLE_NAME}",
+        "---",
+        "",
         "# GitHub Star 索引",
         "",
         "> 这是自动生成页。请运行 GitHub Star Index Sync skill 重建"
         "（Codex：`$github-star-index-sync`；Claude Code：`/github-star-index-sync`）。",
         f"> 更新时间：{state.get('updated_at') or now_string()}",
         f"> 项目总数：{len(projects)}",
-        f"> 分类总数：{sum(1 for category in categories if grouped.get(category['id']))}",
+        f"> 分类总数：{sum(1 for category in categories if any(grouped.get(group['id']) for group in groups if group['category_id'] == category['id']))}",
+        f"> 用途组总数：{sum(1 for group in groups if grouped.get(group['id']))}",
         "",
     ]
-    nonempty = [category for category in categories if grouped.get(category["id"])]
-    for category_index, category in enumerate(nonempty):
-        items = sorted(
-            grouped[category["id"]],
-            key=lambda item: (item["title"].casefold(), item["repo"].casefold()),
+    nonempty = [
+        category
+        for category in categories
+        if any(
+            grouped.get(group["id"])
+            for group in groups
+            if group["category_id"] == category["id"]
         )
-        lines.append(f"## {category['name']}（{len(items)}）")
+    ]
+    for category_index, category in enumerate(nonempty):
+        category_groups = [
+            group
+            for group in groups
+            if group["category_id"] == category["id"] and grouped.get(group["id"])
+        ]
+        category_count = sum(len(grouped[group["id"]]) for group in category_groups)
+        lines.append(f"## 🗂 分类｜{category['name']}（{category_count}）")
         lines.append("")
-        for index, record in enumerate(items):
-            lines.extend(
-                [
-                    f"### {record['title']}",
-                    "",
-                    f"- **Obsidian：** [[{record['note_path']}|打开笔记]]",
-                    f"- **GitHub：** [{record['repo']}]({record['url']})",
-                    f"- **项目用途：** {record['purpose']}",
-                    f"- **适合用户：** {record['audience']}",
-                    "",
-                ]
+        for group_index, group in enumerate(category_groups):
+            items = sorted(
+                grouped[group["id"]],
+                key=lambda item: (item["title"].casefold(), item["repo"].casefold()),
             )
-            if index < len(items) - 1:
-                lines.extend(["---", ""])
+            lines.append(f"### ◼ 用途组｜{group['name']}（{len(items)}）")
+            lines.append("")
+            for record in items:
+                lines.extend(
+                    [
+                        f"#### 📦 项目｜{record['title']} · ★ "
+                        f"{format_stars(record.get('stars'))}",
+                        "",
+                        f"- **拥有者：** {render_owner(record)}",
+                        f"- **链接：** [[{record['note_path']}|打开笔记]] · "
+                        f"[{record['repo']}]({record['url']})",
+                        f"- **定位：** {record['positioning']}",
+                        f"- **特点：** {record['highlight']}",
+                        f"- **适用场景：** {record['scenario']}",
+                        f"- **关键词：** {'、'.join(record['keywords'])}",
+                        "",
+                    ]
+                )
+            if group_index < len(category_groups) - 1:
+                lines.append("")
         if category_index < len(nonempty) - 1:
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -757,13 +954,88 @@ def meaningful_index_changed(output_path: Path, state: dict[str, Any]) -> bool:
     )
 
 
-def prune_categories(state: dict[str, Any]) -> None:
-    used = {record.get("category_id") for record in state["projects"].values()}
-    categories = [category for category in state["categories"] if category["id"] in used]
+def prune_taxonomy(state: dict[str, Any]) -> None:
+    used_groups = {record.get("group_id") for record in state["projects"].values()}
+    groups = [group for group in state.get("groups", []) if group["id"] in used_groups]
+    group_order: dict[str, int] = {}
+    for group in sorted(groups, key=lambda item: item["order"]):
+        category_id = group["category_id"]
+        group["order"] = group_order.get(category_id, 0)
+        group_order[category_id] = group["order"] + 1
+    state["groups"] = groups
+
+    used_categories = {group["category_id"] for group in groups}
+    categories = [
+        category for category in state["categories"] if category["id"] in used_categories
+    ]
     categories.sort(key=lambda item: item["order"])
     for index, category in enumerate(categories):
         category["order"] = index
     state["categories"] = categories
+
+
+def taxonomy_review_fingerprint(state: dict[str, Any]) -> str:
+    payload = {
+        "categories": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "description": item.get("description"),
+                "order": item.get("order"),
+            }
+            for item in state.get("categories", [])
+        ],
+        "groups": [
+            {
+                "id": item.get("id"),
+                "category_id": item.get("category_id"),
+                "name": item.get("name"),
+                "description": item.get("description"),
+                "order": item.get("order"),
+            }
+            for item in state.get("groups", [])
+        ],
+        "projects": [
+            {
+                "key": key,
+                "source": record.get("source", {}).get("fingerprint", ""),
+                "category_id": record.get("category_id", ""),
+                "group_id": record.get("group_id", ""),
+            }
+            for key, record in sorted(state.get("projects", {}).items())
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def taxonomy_review_hints(
+    state: dict[str, Any],
+    pending_items: list[dict[str, Any]],
+    migration_from: int | None,
+    regroup: bool,
+) -> list[str]:
+    hints: list[str] = []
+    if migration_from:
+        hints.append("schema v2 迁移需要为全部项目建立首版用途组。")
+    if regroup:
+        hints.append("用户显式要求全量重新审查分类和用途组。")
+    if any(not item.get("existing_category_id") for item in pending_items):
+        hints.append("存在尚未归入一级分类的新项目。")
+    if any(not item.get("existing_group_id") for item in pending_items):
+        hints.append("存在尚未归入用途组的项目。")
+    counts: dict[str, int] = {}
+    for record in state.get("projects", {}).values():
+        category_id = record.get("category_id")
+        if category_id:
+            counts[category_id] = counts.get(category_id, 0) + 1
+    for category in state.get("categories", []):
+        if counts.get(category["id"], 0) >= 12:
+            hints.append(
+                f"分类“{category['name']}”包含 {counts[category['id']]} 个项目，"
+                "需要检查是否存在可拆分的用途簇。"
+            )
+    return hints
 
 
 def commit_state_and_index(state_path: Path, output_path: Path, state: dict[str, Any]) -> bool:
@@ -783,6 +1055,11 @@ def prepare(args: argparse.Namespace) -> int:
     output_path = resolve_path(vault, args.output or DEFAULT_OUTPUT)
     source_dir = args.source or DEFAULT_SOURCE
     state = load_state(state_path)
+    migration_from = (
+        state.get("schema_version")
+        if state.get("schema_version") != SCHEMA_VERSION
+        else None
+    )
     projects = load_projects(vault, source_dir)
     old_projects = state.get("projects", {})
     token = get_token()
@@ -804,7 +1081,9 @@ def prepare(args: argparse.Namespace) -> int:
         "schema_version": SCHEMA_VERSION,
         "updated_at": state.get("updated_at", ""),
         "categories": [dict(category) for category in state.get("categories", [])],
+        "groups": [dict(group) for group in state.get("groups", [])],
         "projects": {},
+        "taxonomy_review_fingerprint": state.get("taxonomy_review_fingerprint", ""),
     }
     pending_items: list[dict[str, Any]] = []
     refresh_keys = {value.lower() for value in args.refresh}
@@ -818,19 +1097,26 @@ def prepare(args: argparse.Namespace) -> int:
         record = project_record(project, fetched[project.key], previous)
         candidate["projects"][project.key] = record
         changed = (
-            not previous.get("purpose")
-            or not previous.get("audience")
+            migration_from is not None
+            or not previous.get("positioning")
+            or not previous.get("highlight")
+            or not previous.get("scenario")
+            or not previous.get("keywords")
+            or not previous.get("group_id")
             or previous.get("source", {}).get("fingerprint")
             != record["source"].get("fingerprint")
             or project.key in refresh_keys
             or args.regroup
         )
         if changed:
-            locked = bool(previous.get("category_id")) and not args.regroup
-            pending_items.append(project_for_pending(record, locked))
+            category_locked = bool(previous.get("category_id")) and not args.regroup
+            group_locked = bool(previous.get("group_id")) and not args.regroup
+            pending_items.append(
+                project_for_pending(record, category_locked, group_locked)
+            )
 
     if not pending_items:
-        prune_categories(candidate)
+        prune_taxonomy(candidate)
         changed = commit_state_and_index(state_path, output_path, candidate)
         if pending_path.exists():
             pending_path.unlink()
@@ -842,6 +1128,7 @@ def prepare(args: argparse.Namespace) -> int:
 
     pending_payload = {
         "schema_version": SCHEMA_VERSION,
+        "migration_from": migration_from,
         "mode": "regroup" if args.regroup else "incremental",
         "vault": str(vault),
         "source": source_dir,
@@ -849,12 +1136,21 @@ def prepare(args: argparse.Namespace) -> int:
         "state_path": str(state_path),
         "created_at": now_string(),
         "categories": candidate["categories"],
+        "groups": candidate["groups"],
         "projects": pending_items,
         "candidate_state": candidate,
+        "taxonomy_review_fingerprint": taxonomy_review_fingerprint(candidate),
+        "taxonomy_review_hints": taxonomy_review_hints(
+            candidate, pending_items, migration_from, args.regroup
+        ),
         "warnings": sorted(warnings),
     }
     atomic_write_json(pending_path, pending_payload)
     print(f"[PENDING] 需要 AI 助手归纳 {len(pending_items)} 个项目: {pending_path}")
+    if migration_from:
+        print(f"[PENDING] schema v{migration_from} 将在用户确认用途组后迁移到 v3。")
+    if pending_payload["taxonomy_review_hints"]:
+        print("[PENDING] 检测到分类或用途组审查提示，结构变化必须先征得用户确认。")
     print("[PENDING] 生成 updates.json 后运行 finalize；旧索引未被修改。")
     for warning in sorted(warnings):
         print(f"[WARN] {warning}")
@@ -894,6 +1190,47 @@ def validate_categories(categories: Any) -> list[dict[str, Any]]:
     return result
 
 
+def validate_groups(groups: Any, category_ids: set[str]) -> list[dict[str, Any]]:
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("updates.json 必须提供非空 groups 数组。")
+    result: list[dict[str, Any]] = []
+    ids: set[str] = set()
+    names: set[tuple[str, str]] = set()
+    order_by_category: dict[str, int] = {}
+    for raw in groups:
+        if not isinstance(raw, dict):
+            raise ValueError("每个用途组必须是对象。")
+        group_id = str(raw.get("id", "")).strip()
+        category_id = str(raw.get("category_id", "")).strip()
+        name = str(raw.get("name", "")).strip()
+        description = str(raw.get("description", "")).strip()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,63}", group_id):
+            raise ValueError(f"用途组 id 不合法: {group_id}")
+        if category_id not in category_ids:
+            raise ValueError(f"用途组 {group_id} 使用了不存在的分类: {category_id}")
+        if not name or len(name) > 30:
+            raise ValueError(f"用途组名称为空或超过30字: {name}")
+        if not description or len(description) > 100:
+            raise ValueError(f"用途组说明为空或超过100字: {name}")
+        name_key = (category_id, name)
+        if group_id in ids or name_key in names:
+            raise ValueError(f"用途组 id 或同分类名称重复: {group_id}/{name}")
+        ids.add(group_id)
+        names.add(name_key)
+        order = order_by_category.get(category_id, 0)
+        order_by_category[category_id] = order + 1
+        result.append(
+            {
+                "id": group_id,
+                "category_id": category_id,
+                "name": name,
+                "description": description,
+                "order": order,
+            }
+        )
+    return result
+
+
 def validate_summary_text(value: Any, label: str, limit: int) -> str:
     text = str(value or "").strip()
     if not text:
@@ -905,16 +1242,83 @@ def validate_summary_text(value: Any, label: str, limit: int) -> str:
     return text
 
 
-def validate_updates(pending: dict[str, Any], updates: dict[str, Any]) -> tuple[list, dict]:
+def validate_keywords(value: Any, key: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{key} 的 keywords 必须是数组。")
+    keywords = [str(item).strip() for item in value]
+    if not KEYWORD_MIN <= len(keywords) <= KEYWORD_MAX:
+        raise ValueError(
+            f"{key} 的关键词数量必须为 {KEYWORD_MIN}～{KEYWORD_MAX} 个。"
+        )
+    if any(not item or "\n" in item or "\r" in item for item in keywords):
+        raise ValueError(f"{key} 的关键词不能为空或包含换行。")
+    too_long = [item for item in keywords if len(item) > KEYWORD_LIMIT]
+    if too_long:
+        raise ValueError(f"{key} 的关键词超过{KEYWORD_LIMIT}字: {too_long[0]}")
+    if len(set(keywords)) != len(keywords):
+        raise ValueError(f"{key} 的关键词不能重复。")
+    return keywords
+
+
+def available_sources(expected: dict[str, Any]) -> set[str]:
+    sources = {
+        name
+        for name, field in (
+            ("readme", "readme_evidence"),
+            ("repo-description", "repo_description"),
+            ("local-description", "local_description"),
+        )
+        if str(expected.get(field, "")).strip()
+        and str(expected.get(field, "")).strip().lower() != "no description"
+    }
+    sources.add("insufficient")
+    return sources
+
+
+def validate_source_basis(
+    raw: Any,
+    expected: dict[str, Any],
+    key: str,
+) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{key} 的 source_basis 必须按字段提供对象。")
+    required = {"positioning", "highlight", "scenario"}
+    if set(raw) != required:
+        raise ValueError(
+            f"{key} 的 source_basis 必须且只能包含 positioning/highlight/scenario。"
+        )
+    allowed = {"readme", "repo-description", "local-description", "insufficient"}
+    available = available_sources(expected)
+    result: dict[str, str] = {}
+    for field in sorted(required):
+        basis = str(raw.get(field, "")).strip()
+        if basis not in allowed:
+            raise ValueError(f"{key} 的 {field} source_basis 不合法: {basis}")
+        if basis not in available:
+            raise ValueError(f"{key} 的 {field} source_basis 没有对应的可用内容: {basis}")
+        result[field] = basis
+    return result
+
+
+def canonical_taxonomy(items: list[dict[str, Any]], fields: tuple[str, ...]) -> list[tuple]:
+    return [tuple(item.get(field) for field in fields) for item in items]
+
+
+def validate_updates(
+    pending: dict[str, Any],
+    updates: dict[str, Any],
+    approve_taxonomy: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], bool]:
     categories = validate_categories(updates.get("categories"))
     category_ids = {category["id"] for category in categories}
+    groups = validate_groups(updates.get("groups"), category_ids)
+    groups_by_id = {group["id"]: group for group in groups}
     raw_projects = updates.get("projects")
     if not isinstance(raw_projects, list):
         raise ValueError("updates.json 必须提供 projects 数组。")
 
     expected = {project["key"]: project for project in pending["projects"]}
     submitted: dict[str, dict[str, Any]] = {}
-    allowed_basis = {"readme", "repo-description", "local-description", "insufficient"}
     for raw in raw_projects:
         if not isinstance(raw, dict):
             raise ValueError("项目更新必须是对象。")
@@ -926,58 +1330,64 @@ def validate_updates(pending: dict[str, Any], updates: dict[str, Any]) -> tuple[
         category_id = str(raw.get("category_id", "")).strip()
         if category_id not in category_ids:
             raise ValueError(f"{key} 使用了不存在的分类: {category_id}")
-        if expected[key].get("category_locked") and category_id != expected[key].get(
-            "existing_category_id"
-        ):
-            raise ValueError(f"普通同步不能改变已有项目分类: {key}")
-        basis = str(raw.get("source_basis", "")).strip()
-        if basis not in allowed_basis:
-            raise ValueError(f"{key} 的 source_basis 不合法: {basis}")
-        available_sources = {
-            name
-            for name, field in (
-                ("readme", "readme_evidence"),
-                ("repo-description", "repo_description"),
-                ("local-description", "local_description"),
-            )
-            if str(expected[key].get(field, "")).strip()
-            and str(expected[key].get(field, "")).strip().lower() != "no description"
+        group_id = str(raw.get("group_id", "")).strip()
+        group = groups_by_id.get(group_id)
+        if not group:
+            raise ValueError(f"{key} 使用了不存在的用途组: {group_id}")
+        if group["category_id"] != category_id:
+            raise ValueError(f"{key} 的用途组不属于所选分类: {group_id}")
+        source_basis = validate_source_basis(raw.get("source_basis"), expected[key], key)
+        positioning = validate_summary_text(
+            raw.get("positioning"), f"{key} 项目定位", POSITIONING_LIMIT
+        )
+        highlight = validate_summary_text(
+            raw.get("highlight"), f"{key} 核心特点", HIGHLIGHT_LIMIT
+        )
+        scenario = validate_summary_text(
+            raw.get("scenario"), f"{key} 适用场景", SCENARIO_LIMIT
+        )
+        insufficient_markers = {
+            "positioning": (positioning, POSITIONING_UNKNOWN),
+            "highlight": (highlight, HIGHLIGHT_UNKNOWN),
+            "scenario": (scenario, SCENARIO_UNKNOWN),
         }
-        if not available_sources:
-            available_sources.add(str(expected[key].get("source_basis", "insufficient")))
-        if basis not in available_sources:
-            raise ValueError(
-                f"{key} 的 source_basis 没有对应的可用内容: {basis}"
-            )
-        purpose = validate_summary_text(raw.get("purpose"), f"{key} 项目用途", PURPOSE_LIMIT)
-        if basis == "insufficient" and purpose != "项目说明不足，需人工确认":
-            raise ValueError(f"{key} 缺少可靠说明时必须标记为需人工确认。")
+        for field, (value, marker) in insufficient_markers.items():
+            if source_basis[field] == "insufficient" and value != marker:
+                raise ValueError(f"{key} 的 {field} 缺少证据时必须标记为“{marker}”。")
         submitted[key] = {
             "category_id": category_id,
-            "purpose": purpose,
-            "audience": validate_summary_text(
-                raw.get("audience"), f"{key} 适合用户", AUDIENCE_LIMIT
-            ),
-            "source_basis": basis,
+            "group_id": group_id,
+            "positioning": positioning,
+            "highlight": highlight,
+            "scenario": scenario,
+            "keywords": validate_keywords(raw.get("keywords"), key),
+            "source_basis": source_basis,
         }
     missing = sorted(set(expected) - set(submitted))
     if missing:
         raise ValueError(f"updates.json 缺少项目: {', '.join(missing)}")
 
-    if pending.get("mode") != "regroup":
-        old_by_id = {item["id"]: item for item in pending.get("categories", [])}
-        new_by_id = {item["id"]: item for item in categories}
-        old_order = [item["id"] for item in pending.get("categories", [])]
-        retained_order = [item["id"] for item in categories if item["id"] in old_by_id]
-        if retained_order != old_order:
-            raise ValueError("普通同步不能改变已有分类顺序。")
-        for category_id, old in old_by_id.items():
-            new = new_by_id.get(category_id)
-            if not new:
-                raise ValueError(f"普通同步不能删除已有分类: {category_id}")
-            if new["name"] != old["name"] or new["description"] != old["description"]:
-                raise ValueError(f"普通同步不能修改已有分类: {category_id}")
-    return categories, submitted
+    category_fields = ("id", "name", "description", "order")
+    group_fields = ("id", "category_id", "name", "description", "order")
+    taxonomy_changed = (
+        canonical_taxonomy(categories, category_fields)
+        != canonical_taxonomy(pending.get("categories", []), category_fields)
+        or canonical_taxonomy(groups, group_fields)
+        != canonical_taxonomy(pending.get("groups", []), group_fields)
+    )
+    for key, expected_item in expected.items():
+        existing_category = expected_item.get("existing_category_id")
+        existing_group = expected_item.get("existing_group_id")
+        if existing_category and submitted[key]["category_id"] != existing_category:
+            taxonomy_changed = True
+        if existing_group and submitted[key]["group_id"] != existing_group:
+            taxonomy_changed = True
+    if taxonomy_changed and not approve_taxonomy:
+        raise ValueError(
+            "分类、用途组或既有项目归属发生变化；请先通过交互问题取得用户确认，"
+            "再使用 --approve-taxonomy。"
+        )
+    return categories, groups, submitted, taxonomy_changed
 
 
 def finalize(args: argparse.Namespace) -> int:
@@ -993,9 +1403,12 @@ def finalize(args: argparse.Namespace) -> int:
     if Path(pending.get("vault", "")).resolve() != vault:
         raise ValueError("待处理文件属于其他 vault。")
 
-    categories, submitted = validate_updates(pending, updates)
+    categories, groups, submitted, taxonomy_changed = validate_updates(
+        pending, updates, approve_taxonomy=args.approve_taxonomy
+    )
     state = pending["candidate_state"]
     state["categories"] = categories
+    state["groups"] = groups
     for key, update in submitted.items():
         record = state["projects"][key]
         record.update(update)
@@ -1004,12 +1417,21 @@ def finalize(args: argparse.Namespace) -> int:
     incomplete = [
         key
         for key, record in state["projects"].items()
-        if not record.get("purpose") or not record.get("audience") or not record.get("category_id")
+        if not record.get("positioning")
+        or not record.get("highlight")
+        or not record.get("scenario")
+        or not record.get("keywords")
+        or not record.get("category_id")
+        or not record.get("group_id")
     ]
     if incomplete:
         raise ValueError(f"状态中仍有未完成项目: {', '.join(sorted(incomplete))}")
 
-    prune_categories(state)
+    prune_taxonomy(state)
+    state["schema_version"] = SCHEMA_VERSION
+    state["taxonomy_review_fingerprint"] = pending.get(
+        "taxonomy_review_fingerprint", taxonomy_review_fingerprint(state)
+    )
     state_path = resolve_path(vault, args.state or DEFAULT_STATE)
     output_path = resolve_path(vault, args.output or DEFAULT_OUTPUT)
     changed = commit_state_and_index(state_path, output_path, state)
@@ -1018,6 +1440,9 @@ def finalize(args: argparse.Namespace) -> int:
     print(f"[OK] 状态文件: {state_path}")
     print(f"[OK] 项目总数: {len(state['projects'])}")
     print(f"[OK] 分类总数: {len(state['categories'])}")
+    print(f"[OK] 用途组总数: {len(state['groups'])}")
+    if taxonomy_changed:
+        print("[OK] 已应用用户确认的分类或用途组调整。")
     return 0
 
 
@@ -1028,6 +1453,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         return doctor(args)
     args = apply_runtime_config(args)
+    if args.command == "install-style":
+        return install_style(args)
     if args.command == "prepare":
         return prepare(args)
     return finalize(args)

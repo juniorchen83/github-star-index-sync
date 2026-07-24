@@ -28,6 +28,9 @@ class InstallTests(unittest.TestCase):
             codex = home / ".codex" / "skills" / install_skill.SKILL_NAME
             claude = home / ".claude" / "skills" / install_skill.SKILL_NAME
             self.assertTrue((canonical / "SKILL.md").is_file())
+            self.assertTrue(
+                (canonical / "assets" / "github-star-index.css").is_file()
+            )
             self.assertTrue(codex.is_symlink())
             self.assertTrue(claude.is_symlink())
             self.assertEqual(codex.resolve(), canonical.resolve())
@@ -57,6 +60,44 @@ class InstallTests(unittest.TestCase):
             self.assertEqual((entry / "keep.txt").read_text(encoding="utf-8"), "keep")
             self.assertFalse(
                 (home / ".agents" / "skills" / install_skill.SKILL_NAME).exists()
+            )
+
+    def test_replace_preserves_canonical_symlink_and_updates_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            target = root / "shared" / install_skill.SKILL_NAME
+            target.mkdir(parents=True)
+            for relative in install_skill.REQUIRED_FILES:
+                path = target / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("old", encoding="utf-8")
+            canonical = home / ".agents" / "skills" / install_skill.SKILL_NAME
+            canonical.parent.mkdir(parents=True)
+            canonical.symlink_to(target, target_is_directory=True)
+            for entry in (
+                home / ".codex" / "skills" / install_skill.SKILL_NAME,
+                home / ".claude" / "skills" / install_skill.SKILL_NAME,
+            ):
+                entry.parent.mkdir(parents=True)
+                entry.symlink_to(target, target_is_directory=True)
+
+            args = install_skill.parse_args(
+                ["--home", str(home), "--replace"]
+            )
+            with mock.patch.object(install_skill, "run_package_tests"):
+                self.assertEqual(install_skill.install(args), 0)
+
+            self.assertTrue(canonical.is_symlink())
+            self.assertEqual(canonical.resolve(), target.resolve())
+            self.assertNotEqual(
+                (target / "SKILL.md").read_text(encoding="utf-8"),
+                "old",
+            )
+            self.assertFalse(
+                target.with_name(
+                    f".{install_skill.SKILL_NAME}.canonical-backup"
+                ).exists()
             )
 
 
