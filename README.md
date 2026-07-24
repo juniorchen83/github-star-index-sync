@@ -2,9 +2,11 @@
 
 `github-star-index-sync` 是一个用于整理 GitHub Star 索引的 skill。
 
-当你使用“GitHub Integration”这个 Obsidian 插件将星标项目同步到本地知识库后，`github-star-index-sync` 会读取星标项目资料，结合原仓库 README 证据，生成一份按需求和用途组织、便于搜索与比较的 GitHub Star 索引。
+当你使用“GitHub Integration”这个 Obsidian 插件将星标项目同步到本地知识库后，`github-star-index-sync` 会读取星标项目资料，结合原仓库 README 和 GitHub 元数据，生成一份按需求与用途组织、便于搜索和比较的 GitHub Star 索引。
 
-这个仓库保存的是 skill 的源码、脚本和测试，适合直接从 GitHub 查看、维护和发布。
+索引会展示项目定位、辨识度特点、适用场景、检索关键词、拥有者和 Star 数，并用“分类 → 用途组 → 项目”三级结构聚拢用途相近的项目。
+
+这个仓库保存的是 skill 的源码、运行资产和测试，适合直接从 GitHub 安装、维护和发布。
 
 ## 主要功能
 
@@ -14,6 +16,7 @@
 - 生成项目定位、核心特点、适用场景和中文检索关键词
 - 展示项目拥有者和 GitHub Star 数，但保持项目名排序
 - 用显式层级标签和专用 Obsidian CSS 区分分类、用途组与项目
+- 拥有者或 Star 数单独变化时直接更新元数据，不触发 AI 摘要
 - 通过用户确认后调整分类、用途组或既有项目归属
 - 修正某个项目的定位或特点
 - 配置默认的 Obsidian vault
@@ -32,7 +35,9 @@
 - 定位、特点和适用场景优先根据 README 证据生成
 - 证据不足时，不要硬猜，分别保留“项目定位无法确认”“核心特点无法确认”或“适用场景无法确认”
 - 分类、用途组及既有项目归属发生变化前必须由用户确认
-- Star 数变化不触发 AI 重新总结
+- 拥有者或 Star 数变化不触发 AI 重新总结
+- 同一用途组内始终按项目名排序，拥有者和 Star 数不参与排序
+- 专用 CSS 只作用于带有 `github-star-index` 页面类的索引，不改变其他笔记
 - 涉及 GitHub token 时，不要把 token 写进仓库文件
 
 ## 仓库结构
@@ -61,7 +66,7 @@ github-star-index-sync-repo/
 - `skills/github-star-index-sync/SKILL.md`：skill 的入口说明
 - `skills/github-star-index-sync/scripts/`：安装、准备、生成索引的脚本
 - `skills/github-star-index-sync/assets/`：仅作用于索引页的 Obsidian CSS
-- `skills/github-star-index-sync/tests/`：基础测试
+- `skills/github-star-index-sync/tests/`：回归测试；不是运行 skill 的必需文件，但建议随源码仓库发布
 - `skills/github-star-index-sync/agents/`：与 agent 行为相关的配置
 
 ## 前置条件
@@ -84,13 +89,19 @@ python3 skills/github-star-index-sync/scripts/install.py
 安装脚本会：
 
 - 把 skill 安装到共享目录 `~/.agents/skills/github-star-index-sync`
-- 为 Codex 和 Claude Code 创建入口
+- 为 Codex 和 Claude Code 创建指向共享目录的入口
 - 检查核心脚本和测试是否可用
 
 如果你想先看安装计划，不真正修改文件，可以先试：
 
 ```bash
 python3 skills/github-star-index-sync/scripts/install.py --dry-run
+```
+
+如果共享目录中已经安装过旧版本，确认来源无误后使用：
+
+```bash
+python3 skills/github-star-index-sync/scripts/install.py --replace
 ```
 
 ### 方式二：从打包文件安装
@@ -101,7 +112,7 @@ python3 skills/github-star-index-sync/scripts/install.py --dry-run
 
 ### 1. 配置默认 vault
 
-首次使用时，先配置你的 Obsidian vault：
+首次使用时，先配置你的 Obsidian vault。样式安装是显式操作，推荐首次配置时一起执行：
 
 ```bash
 python3 skills/github-star-index-sync/scripts/build_index.py configure --vault "/path/to/obsidian-vault"
@@ -119,13 +130,20 @@ python3 skills/github-star-index-sync/scripts/build_index.py doctor
 
 ## 使用方法
 
+在 Codex 中可以通过 `$github-star-index-sync` 调用，在 Claude Code 中可以通过 `/github-star-index-sync` 调用。下面的命令也可以直接运行脚本。
+
 ### 1. 更新索引
 
 ```bash
 python3 skills/github-star-index-sync/scripts/build_index.py prepare
 ```
 
-如果命令返回有待处理内容，就根据生成的 `pending.json` 补充项目说明，再执行 `finalize`：
+`prepare` 的主要结果：
+
+- 返回码 `0`：没有 AI 摘要任务；元数据和索引已经更新，或内容没有变化。
+- 返回码 `2`：生成了 `<vault>/.github-star-index/pending.json`，需要补充项目摘要或处理分类建议；旧索引此时不会被覆盖。
+
+如果产生 pending，就根据 README 证据生成完整的更新 JSON，再执行 `finalize`：
 
 ```bash
 python3 skills/github-star-index-sync/scripts/build_index.py finalize \
@@ -166,6 +184,17 @@ python3 skills/github-star-index-sync/scripts/build_index.py doctor
 ```
 
 如果 vault 没有 `.obsidian` 目录，命令会停止并提示错误，不会擅自创建 Obsidian 配置。
+
+`doctor` 会分别报告样式文件是否已经安装，以及 CSS snippet 是否已经启用。
+
+## 增量更新规则
+
+- 新项目或 README 内容变化可能产生 AI 摘要任务。
+- README 变化只刷新描述字段，不自动移动既有项目。
+- 缺少拥有者信息的旧 schema v3 状态会自动补全 owner，不产生摘要任务。
+- GitHub API 暂时失败时，Star 数依次回退到旧状态或本地笔记；拥有者至少保留从仓库地址解析出的账号和链接。
+- `--refresh owner/repo` 只刷新指定项目的摘要，保留分类和用途组。
+- `--regroup` 只生成全量重组建议，不能绕过用户确认。
 
 ## 生成结果包含什么
 
@@ -224,14 +253,30 @@ cssclasses:
 
 每个项目只保留支持检索和比较的关键信息，并按“一级分类 → 用途组 → 项目”排列。同一用途组内按项目名排序，拥有者和 Star 数只用于识别与参考。即使未安装 CSS，标题中的图标与显式标签也能区分三级结构。
 
+拥有者类型来自 GitHub 仓库 API，并显示为“组织”“个人”或“机器人”。如果类型无法确认，只显示账号链接，不做推断。
+
 ## Schema v2 迁移
 
 旧状态会在下一次 `prepare` 时进入迁移 pending。迁移会保留原有一级分类和项目链接，为所有项目补充用途组及新描述字段。用户确认并成功 `finalize` 前，旧状态和旧索引不会被覆盖。
 
 已经使用 schema v3、但还没有拥有者字段的状态，会在下一次普通 `prepare` 中自动补齐。这个过程不会触发 AI 摘要，也不需要分类审批。
 
+## 开发与验证
+
+运行完整测试：
+
+```bash
+python3 -m unittest discover \
+  -s skills/github-star-index-sync/tests \
+  -v
+```
+
+`tests/` 不属于 skill 的运行时必需文件；没有测试目录时，安装器仍会编译检查核心脚本。但 GitHub 源码仓库建议保留测试，以便验证 schema 迁移、分类审批、owner/Star 增量更新、CSS 安装和全局安装行为。
+
 ## ROADMAP
 - [x] 兼容 Codex / Claude Code，读取 Obsidian 星标笔记和 GitHub 仓库并生成索引
 - [x] 按需求生成项目定位、特点、适用场景、关键词和用途组
 - [x] 用户确认后调整分类结构
+- [x] 展示项目拥有者和 Star 数，并支持无摘要的元数据增量更新
+- [x] 提供分类、用途组、项目三级视觉层级和可安装的 Obsidian CSS
 - [ ] 优化安装方式，兼容更多支持 Agent Skill 的 CLI 或 GUI 工具
